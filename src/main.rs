@@ -261,7 +261,7 @@ async fn on_connected(
                 }
                 if !send(
                     socket,
-                    message_xml("sys@moblin2jpnkn", jid, &format!("sys_moblin2jpnkn_{}", CLIENT_SEQ.load(Ordering::Relaxed)), "接続しました"),
+                    message_xml("sys@moblin2jpnkn/moblin2jpnkn", jid, &format!("sys_moblin2jpnkn_{}", CLIENT_SEQ.load(Ordering::Relaxed)), "接続しました"),
                 )
                 .await
                 {
