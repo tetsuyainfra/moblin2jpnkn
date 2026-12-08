@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use std::{fmt, fmt::Display};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
@@ -27,6 +28,18 @@ const NS_BIND: &str = "urn:ietf:params:xml:ns:xmpp-bind";
 const NS_SESSION: &str = "urn:ietf:params:xml:ns:xmpp-session";
 
 static CLIENT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy)]
+struct Connection {
+    remote: SocketAddr,
+    no: u64,
+}
+
+impl Display for Connection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} connection_no={}", self.remote, self.no)
+    }
+}
 
 #[derive(PartialEq)]
 enum Phase {
@@ -98,7 +111,11 @@ async fn send(socket: &mut WebSocket, xml: String) -> bool {
 }
 
 async fn session(mut socket: WebSocket, cfg: Arc<Config>, remote: SocketAddr) {
-    info!("{remote} connected");
+    let connection = Connection {
+        remote,
+        no: CLIENT_SEQ.fetch_add(1, Ordering::Relaxed),
+    };
+    info!("{connection} connected");
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     let mut phase = Phase::Handshake;
     let mut jid = String::new();
@@ -117,19 +134,19 @@ async fn session(mut socket: WebSocket, cfg: Arc<Config>, remote: SocketAddr) {
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                     Some(Ok(_)) => continue,
                 };
-                info!("{remote} received message: {}", text);
+                info!("{connection} received message: {}", text);
                 let stanza = match xmpp::parse(text.as_str()) {
                     Ok(s) => s,
                     Err(e) => {
-                        warn!("{remote} failed to parse message: {e}");
+                        warn!("{connection} failed to parse message: {e}");
                         break;
                     }
                 };
                 let ok = match phase {
-                    Phase::Handshake => on_handshake(&mut socket, &mut phase, &stanza, remote).await,
-                    Phase::Auth => on_auth(&mut socket, &mut phase, &stanza, &mut jid, remote).await,
+                    Phase::Handshake => on_handshake(&mut socket, &mut phase, &stanza, connection).await,
+                    Phase::Auth => on_auth(&mut socket, &mut phase, &stanza, &mut jid, connection).await,
                     Phase::Connected => {
-                        on_connected(&mut socket, &stanza, &jid, &cfg, &tx, &mut mqtt_task, remote).await
+                        on_connected(&mut socket, &stanza, &jid, &cfg, &tx, &mut mqtt_task, connection).await
                     }
                 };
                 if !ok {
@@ -147,17 +164,17 @@ async fn session(mut socket: WebSocket, cfg: Arc<Config>, remote: SocketAddr) {
     if let Some(t) = mqtt_task {
         t.abort();
     }
-    info!("{remote} disconnected");
+    info!("{connection} disconnected");
 }
 
 async fn on_handshake(
     socket: &mut WebSocket,
     phase: &mut Phase,
     stanza: &xmpp::Stanza,
-    remote: SocketAddr,
+    connection: Connection,
 ) -> bool {
     if stanza.name != "open" {
-        warn!("{remote} unexpected <{}> in handshake", stanza.name);
+        warn!("{connection} unexpected <{}> in handshake", stanza.name);
         return false;
     }
     *phase = Phase::Auth;
@@ -180,10 +197,10 @@ async fn on_auth(
     phase: &mut Phase,
     stanza: &xmpp::Stanza,
     jid: &mut String,
-    remote: SocketAddr,
+    connection: Connection,
 ) -> bool {
     if stanza.name != "auth" || stanza.attr("mechanism") != Some("PLAIN") {
-        warn!("{remote} unexpected <{}> in auth", stanza.name);
+        warn!("{connection} unexpected <{}> in auth", stanza.name);
         return false;
     }
     let decoded = base64::engine::general_purpose::STANDARD
@@ -193,12 +210,12 @@ async fn on_auth(
     // authzid\0authcid\0password。Moblinはユーザー名 "moblin" のみ許可し、パスワードは検証しない。
     let authcid = decoded.split('\0').nth(1).unwrap_or("");
     if authcid == "moblin" {
-        info!("{remote} authenticated as {authcid}");
+        info!("{connection} authenticated as {authcid}");
         *jid = format!("{authcid}@osp.dummy/RESOURCE");
         *phase = Phase::Connected;
         send(socket, format!(r#"<success xmlns="{NS_SASL}"/>"#)).await
     } else {
-        warn!("{remote} authentication failed");
+        warn!("{connection} authentication failed");
         let _ = send(
             socket,
             format!(r#"<failure xmlns="{NS_SASL}"><not-authorized/></failure>"#),
@@ -215,7 +232,7 @@ async fn on_connected(
     cfg: &Arc<Config>,
     tx: &mpsc::UnboundedSender<String>,
     mqtt_task: &mut Option<JoinHandle<()>>,
-    remote: SocketAddr,
+    connection: Connection,
 ) -> bool {
     match stanza.name.as_str() {
         "open" => {
@@ -238,7 +255,7 @@ async fn on_connected(
                         xmpp::escape(jid)
                     )),
                     "session" => {}
-                    other => warn!("{remote} unknown iq child: {other}"),
+                    other => warn!("{connection} unknown iq child: {other}"),
                 }
             }
             send(
@@ -252,16 +269,16 @@ async fn on_connected(
                 return false;
             }
             if mqtt_task.is_none() {
-                match spawn_mqtt(cfg, remote, jid.to_string(), tx.clone()) {
+                match spawn_mqtt(cfg, connection, jid.to_string(), tx.clone()) {
                     Ok(h) => *mqtt_task = Some(h),
                     Err(e) => {
-                        error!("{remote} MQTT setup failed: {e}");
+                        error!("{connection} MQTT setup failed: {e}");
                         return false;
                     }
                 }
                 if !send(
                     socket,
-                    message_xml("sys@moblin2jpnkn/moblin2jpnkn", jid, &format!("sys_moblin2jpnkn_{}", CLIENT_SEQ.load(Ordering::Relaxed)), "接続しました"),
+                    connection_message_xml(jid, connection.no),
                 )
                 .await
                 {
@@ -275,7 +292,7 @@ async fn on_connected(
             false
         }
         other => {
-            warn!("{remote} unknown stanza: {other}");
+            warn!("{connection} unknown stanza: {other}");
             true
         }
     }
@@ -283,15 +300,11 @@ async fn on_connected(
 
 fn spawn_mqtt(
     cfg: &Config,
-    remote: SocketAddr,
+    connection: Connection,
     jid: String,
     tx: mpsc::UnboundedSender<String>,
 ) -> Result<JoinHandle<()>, String> {
-    let client_id = format!(
-        "moblin2jpnkn-{}-{}",
-        std::process::id(),
-        CLIENT_SEQ.fetch_add(1, Ordering::Relaxed)
-    );
+    let client_id = format!("moblin2jpnkn-{}-{}", std::process::id(), connection.no);
     let sep = if cfg.mqtt_url.contains('?') { '&' } else { '?' };
     let url = format!("{}{sep}client_id={client_id}", cfg.mqtt_url);
     let mut opts = MqttOptions::parse_url(url).map_err(|e| e.to_string())?;
@@ -305,10 +318,10 @@ fn spawn_mqtt(
         loop {
             match eventloop.poll().await {
                 Ok(Event::Incoming(Packet::ConnAck(_))) => {
-                    info!("{remote} connected to MQTT broker");
+                    info!("{connection} connected to MQTT broker");
                     for t in &topics {
                         if let Err(e) = client.try_subscribe(t, QoS::AtMostOnce) {
-                            error!("{remote} subscribe error: {e}");
+                            error!("{connection} subscribe error: {e}");
                         }
                     }
                 }
@@ -319,12 +332,12 @@ fn spawn_mqtt(
                                 break;
                             }
                         }
-                        None => warn!("{remote} ignored invalid MQTT payload"),
+                        None => warn!("{connection} ignored invalid MQTT payload"),
                     }
                 }
                 Ok(_) => {}
                 Err(e) => {
-                    warn!("{remote} MQTT error: {e}");
+                    warn!("{connection} MQTT error: {e}");
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 }
             }
@@ -347,6 +360,15 @@ fn message_xml(from: &str, to: &str, id: &str, text: &str) -> String {
         xmpp::escape(to),
         xmpp::escape(id),
         xmpp::escape(text),
+    )
+}
+
+fn connection_message_xml(to: &str, connection_no: u64) -> String {
+    message_xml(
+        "sys@moblin2jpnkn/moblin2jpnkn",
+        to,
+        &format!("sys_moblin2jpnkn_{connection_no}"),
+        "接続しました",
     )
 }
 
@@ -381,15 +403,10 @@ mod tests {
 
     #[test]
     fn connection_message_has_moblin_identity() {
-        let xml = message_xml(
-            "moblin2jpnkn",
-            "moblin@osp.dummy/RESOURCE",
-            "moblin2jpnkn",
-            "接続しました",
-        );
+        let xml = connection_message_xml("moblin@osp.dummy/RESOURCE", 42);
         assert_eq!(
             xml,
-            r#"<message xmlns="jabber:client" from="moblin2jpnkn" to="moblin@osp.dummy/RESOURCE" type="chat" id="moblin2jpnkn"><body>接続しました</body></message>"#
+            r#"<message xmlns="jabber:client" from="sys@moblin2jpnkn/moblin2jpnkn" to="moblin@osp.dummy/RESOURCE" type="chat" id="sys_moblin2jpnkn_42"><body>接続しました</body></message>"#
         );
     }
 }
