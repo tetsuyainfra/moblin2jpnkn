@@ -365,7 +365,7 @@ fn message_xml(from: &str, to: &str, id: &str, text: &str) -> String {
 
 fn connection_message_xml(to: &str, connection_no: u64) -> String {
     message_xml(
-        "sys@moblin2jpnkn/moblin2jpnkn",
+        "sys@moblin2jpnkn/sys",
         to,
         &format!("sys_moblin2jpnkn_{connection_no}"),
         "接続しました",
@@ -406,7 +406,7 @@ mod tests {
         let xml = connection_message_xml("moblin@osp.dummy/RESOURCE", 42);
         assert_eq!(
             xml,
-            r#"<message xmlns="jabber:client" from="sys@moblin2jpnkn/moblin2jpnkn" to="moblin@osp.dummy/RESOURCE" type="chat" id="sys_moblin2jpnkn_42"><body>接続しました</body></message>"#
+            r#"<message xmlns="jabber:client" from="sys@moblin2jpnkn/sys" to="moblin@osp.dummy/RESOURCE" type="chat" id="sys_moblin2jpnkn_42"><body>接続しました</body></message>"#
         );
     }
 }
