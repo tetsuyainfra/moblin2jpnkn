@@ -345,7 +345,7 @@ fn chat_xml(payload: &[u8], to: &str) -> Option<String> {
         xmpp::escape(&no),
         xmpp::escape(to),
         xmpp::escape(&format!("{bbsid}_{key}_{no}")),
-        xmpp::escape(text),
+        xmpp::escape(&text.replace("<br>", "\n")),
     ))
 }
 
