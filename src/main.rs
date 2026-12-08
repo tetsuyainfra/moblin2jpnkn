@@ -259,6 +259,14 @@ async fn on_connected(
                         return false;
                     }
                 }
+                if !send(
+                    socket,
+                    message_xml("sys@moblin2jpnkn", jid, &format!("sys_moblin2jpnkn_{}", CLIENT_SEQ.load(Ordering::Relaxed)), "接続しました"),
+                )
+                .await
+                {
+                    return false;
+                }
             }
             true
         }
@@ -332,6 +340,16 @@ fn value_str(v: &Value) -> String {
     }
 }
 
+fn message_xml(from: &str, to: &str, id: &str, text: &str) -> String {
+    format!(
+        r#"<message xmlns="jabber:client" from="{}" to="{}" type="chat" id="{}"><body>{}</body></message>"#,
+        xmpp::escape(from),
+        xmpp::escape(to),
+        xmpp::escape(id),
+        xmpp::escape(text),
+    )
+}
+
 /// body: "投稿者<>メール欄<>日時<>本文<>スレッド名" の4番目を本文として XMPP メッセージ化する。
 fn chat_xml(payload: &[u8], to: &str) -> Option<String> {
     let v: Value = serde_json::from_slice(payload).ok()?;
@@ -340,12 +358,11 @@ fn chat_xml(payload: &[u8], to: &str) -> Option<String> {
     let no = v.get("no").map(value_str).unwrap_or_default();
     let bbsid = v.get("bbsid").map(value_str).unwrap_or_default();
     let key = v.get("threadkey").map(value_str).unwrap_or_default();
-    Some(format!(
-        r#"<message xmlns="jabber:client" from="system@example.com/{}" to="{}" type="chat" id="{}"><body>{}</body></message>"#,
-        xmpp::escape(&no),
-        xmpp::escape(to),
-        xmpp::escape(&format!("{bbsid}_{key}_{no}")),
-        xmpp::escape(&text.replace("<br>", "\n")),
+    Some(message_xml(
+        &format!("chat@moblin2jpnkn/{}", &no),
+        to,
+        &format!("{bbsid}_{key}_{no}"),
+        &text.replace("<br>", "\n"),
     ))
 }
 
@@ -359,6 +376,20 @@ mod tests {
         let xml = chat_xml(p, "moblin@osp.dummy/RESOURCE").unwrap();
         assert!(xml.contains("<body>hello &lt;&amp;&gt;</body>"));
         assert!(xml.contains(r#"id="x_2_1""#));
-        assert!(xml.contains(r#"from="system@example.com/1""#));
+        assert!(xml.contains(r#"from="chat@moblin2jpnkn/1""#));
+    }
+
+    #[test]
+    fn connection_message_has_moblin_identity() {
+        let xml = message_xml(
+            "moblin2jpnkn",
+            "moblin@osp.dummy/RESOURCE",
+            "moblin2jpnkn",
+            "接続しました",
+        );
+        assert_eq!(
+            xml,
+            r#"<message xmlns="jabber:client" from="moblin2jpnkn" to="moblin@osp.dummy/RESOURCE" type="chat" id="moblin2jpnkn"><body>接続しました</body></message>"#
+        );
     }
 }
